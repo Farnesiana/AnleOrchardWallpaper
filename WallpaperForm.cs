@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
@@ -11,6 +12,9 @@ internal sealed class WallpaperForm : Form
     private const string VirtualHost = "orchard.local";
     private const string VirtualOrigin = "https://orchard.local/";
     private const string SingleFileUrl = "https://orchard.local/index.html";
+    private const string WebView2DownloadUrl = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
+    private const int WM_SETTINGCHANGE = 0x001A;
+    private const int SPI_SETWORKAREA = 0x002F;
 
     private readonly HostConfig _config;
     private readonly WebView2 _webView;
@@ -19,6 +23,7 @@ internal sealed class WallpaperForm : Form
     private readonly System.Windows.Forms.Timer _revealFallbackTimer;
     private readonly DesktopMouseForwarder _mouseForwarder;
     private readonly uint _taskbarCreatedMsg;
+    private readonly Queue<DateTime> _recentRecoveries = new();
 
     private bool _webReady;
     private bool _initialRevealed;
@@ -26,11 +31,14 @@ internal sealed class WallpaperForm : Form
     private bool _isSuspended;
     private bool _occludedPaused;
     private bool _sessionLocked;
+    private bool _powerSuspended;
     private bool _allowExit;
+    private double _cachedMonitorScale = 1.0;
+    private bool _cdpMoveInFlight;
+    private (int X, int Y, int Buttons)? _pendingCdpMove;
     private byte[]? _singleHtmlBytes;
     private CancellationTokenSource? _suspendCts;
 
-    public event Action<int, bool>? MetricsUpdated;
     public event Action? PickFileRequested;
     public event Action<string>? FileDropped;
     public event Action? OpenRepoRequested;
@@ -97,8 +105,10 @@ internal sealed class WallpaperForm : Form
 
     protected override void WndProc(ref Message m)
     {
-        // Automatically re-attach wallpaper if explorer.exe restarts and recreates Progman/WorkerW.
-        if (_taskbarCreatedMsg != 0 && m.Msg == (int)_taskbarCreatedMsg && HasConfiguredHtml)
+        // Automatically re-attach wallpaper if explorer.exe restarts or taskbar work-area changes (e.g. auto-hide toggle).
+        if (HasConfiguredHtml &&
+            ((_taskbarCreatedMsg != 0 && m.Msg == (int)_taskbarCreatedMsg) ||
+             (m.Msg == WM_SETTINGCHANGE && m.WParam.ToInt32() == SPI_SETWORKAREA)))
         {
             _reattachTimer.Stop();
             _reattachTimer.Start();
@@ -120,7 +130,56 @@ internal sealed class WallpaperForm : Form
     public void SetSessionLocked(bool locked)
     {
         _sessionLocked = locked;
+        if (!locked)
+        {
+            _mouseForwarder.ReinstallIfEnabled();
+        }
         SyncPauseAndAudio();
+    }
+
+    public void OnPowerModeChanged(bool suspending)
+    {
+        _powerSuspended = suspending;
+        if (suspending)
+        {
+            SyncPauseAndAudio();
+        }
+        else
+        {
+            // Delay re-attach & hook recovery slightly after system wake so Explorer & GPU finish resuming.
+            _reattachTimer.Stop();
+            _reattachTimer.Start();
+            SyncPauseAndAudio();
+        }
+    }
+
+    /// <summary>
+    /// Temporarily unhooks WH_MOUSE_LL while a modal file dialog is open so Windows never times out
+    /// and silently drops the hook during long user interactions.
+    /// </summary>
+    public IDisposable SuspendMouseHookTemporarily()
+    {
+        bool isInteractive = _config.Mode == "interactive";
+        bool shouldBeEnabled = _isAttachedToDesktop && (isInteractive || _config.ForwardDesktopClicks);
+        _mouseForwarder.SetEnabled(false);
+        return new ActionDisposable(() =>
+        {
+            if (!IsDisposed && IsHandleCreated)
+            {
+                bool nowInteractive = _config.Mode == "interactive";
+                bool nowEnabled = _isAttachedToDesktop && (nowInteractive || _config.ForwardDesktopClicks);
+                _mouseForwarder.SetEnabled(shouldBeEnabled && nowEnabled, allowDragAndWheel: nowInteractive);
+            }
+        });
+    }
+
+    private sealed class ActionDisposable(Action onDispose) : IDisposable
+    {
+        private Action? _onDispose = onDispose;
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _onDispose, null)?.Invoke();
+        }
     }
 
     public void EvaluateOcclusionNow()
@@ -144,6 +203,7 @@ internal sealed class WallpaperForm : Form
     {
         Screen screen = GetTargetScreen();
         Rectangle workArea = screen.WorkingArea;
+        _cachedMonitorScale = Win32Desktop.GetMonitorScaleFactor(screen);
         _mouseForwarder.UpdateBounds(workArea);
 
         // First-run onboarding (no HTML imported yet): show a centered window so the user can drag a ZIP onto it.
@@ -179,6 +239,7 @@ internal sealed class WallpaperForm : Form
         bool isInteractive = _config.Mode == "interactive";
         bool enableHook = _isAttachedToDesktop && (isInteractive || _config.ForwardDesktopClicks);
         _mouseForwarder.SetEnabled(enableHook, allowDragAndWheel: isInteractive);
+        if (enableHook) _mouseForwarder.ReinstallIfEnabled();
         _occlusionTimer.Start();
         EvaluateOcclusion();
 
@@ -280,7 +341,9 @@ internal sealed class WallpaperForm : Form
 
     public void UpdateMouseForwarder()
     {
-        _mouseForwarder.UpdateBounds(GetTargetScreen().WorkingArea);
+        Screen screen = GetTargetScreen();
+        _cachedMonitorScale = Win32Desktop.GetMonitorScaleFactor(screen);
+        _mouseForwarder.UpdateBounds(screen.WorkingArea);
         bool isInteractive = _config.Mode == "interactive";
         _mouseForwarder.SetEnabled(_isAttachedToDesktop && (isInteractive || _config.ForwardDesktopClicks), allowDragAndWheel: isInteractive);
         PushConfigToBridge();
@@ -289,12 +352,24 @@ internal sealed class WallpaperForm : Form
     /// <summary>
     /// Dispatches real trusted Chromium pointer/wheel input via WebView2 DevTools Protocol so all HUD buttons,
     /// hovers, dragging, file pickers and scroll-zoom work natively while staying behind desktop shortcuts.
+    /// Uses single-flight coalescing for mouseMoved to prevent IPC queue buildup under load.
     /// </summary>
     private void DispatchDesktopPointerViaCdp(string kind, int localPxX, int localPxY, int buttons, int wheelDeltaY)
     {
-        if (!_webReady || _webView.CoreWebView2 is null || _isSuspended) return;
+        if (!_webReady || _webView.IsDisposed || _webView.CoreWebView2 is null || _isSuspended) return;
 
-        double scale = Math.Max(1.0, DeviceDpi / 96.0);
+        if (kind == "move")
+        {
+            if (_cdpMoveInFlight)
+            {
+                _pendingCdpMove = (localPxX, localPxY, buttons);
+                return;
+            }
+            _ = SendCoalescedMoveViaCdpAsync(localPxX, localPxY, buttons);
+            return;
+        }
+
+        double scale = Math.Max(0.75, _cachedMonitorScale);
         double cssX = localPxX / scale;
         double cssY = localPxY / scale;
 
@@ -330,18 +405,65 @@ internal sealed class WallpaperForm : Form
                 buttons,
                 pointerType = "mouse"
             }),
-            _ => JsonSerializer.Serialize(new
-            {
-                type = "mouseMoved",
-                x = cssX,
-                y = cssY,
-                button = buttons != 0 ? "left" : "none",
-                buttons,
-                pointerType = "mouse"
-            })
+            _ => string.Empty
         };
 
-        _ = _webView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", payload);
+        if (!string.IsNullOrEmpty(payload))
+        {
+            _ = DispatchSingleCdpPayloadAsync(payload);
+        }
+    }
+
+    private async Task SendCoalescedMoveViaCdpAsync(int localPxX, int localPxY, int buttons)
+    {
+        _cdpMoveInFlight = true;
+        try
+        {
+            (int X, int Y, int Buttons)? next = (localPxX, localPxY, buttons);
+            while (next is not null)
+            {
+                if (IsDisposed || !_webReady || _webView.IsDisposed || _webView.CoreWebView2 is null || _isSuspended)
+                    break;
+
+                double scale = Math.Max(0.75, _cachedMonitorScale);
+                string payload = JsonSerializer.Serialize(new
+                {
+                    type = "mouseMoved",
+                    x = next.Value.X / scale,
+                    y = next.Value.Y / scale,
+                    button = next.Value.Buttons != 0 ? "left" : "none",
+                    buttons = next.Value.Buttons,
+                    pointerType = "mouse"
+                });
+
+                await _webView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", payload);
+                next = _pendingCdpMove;
+                _pendingCdpMove = null;
+            }
+        }
+        catch
+        {
+            // Swallow transient COM/disposal exceptions during reload, suspend, or shutdown.
+            _pendingCdpMove = null;
+        }
+        finally
+        {
+            _cdpMoveInFlight = false;
+        }
+    }
+
+    private async Task DispatchSingleCdpPayloadAsync(string payload)
+    {
+        try
+        {
+            if (IsDisposed || !_webReady || _webView.IsDisposed || _webView.CoreWebView2 is null || _isSuspended)
+                return;
+            await _webView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", payload);
+        }
+        catch
+        {
+            // Swallow transient COM/disposal exceptions during reload, suspend, or shutdown.
+        }
     }
 
     private async Task InitializeWebViewAsync()
@@ -413,6 +535,7 @@ internal sealed class WallpaperForm : Form
             }
 
             core.DownloadStarting += OnDownloadStarting;
+            core.ProcessFailed += OnProcessFailed;
             core.WebMessageReceived += (_, e) => HandleWebMessage(e);
             core.NavigationCompleted += (_, _) =>
             {
@@ -430,11 +553,51 @@ internal sealed class WallpaperForm : Form
         catch (Exception ex)
         {
             RevealAfterInitialLoad();
-            MessageBox.Show(
-                $"初始化 WebView2 失败，请确认系统已安装 Microsoft Edge WebView2 Runtime。\n\n{ex.Message}",
+            DialogResult choice = MessageBox.Show(
+                $"初始化 WebView2 失败，请确认系统已安装 Microsoft Edge WebView2 Runtime。\n\n是否现在打开微软官方下载页面？\n\n错误详情：{ex.Message}",
                 "安乐果园桌面壁纸",
-                MessageBoxButtons.OK,
+                MessageBoxButtons.YesNo,
                 MessageBoxIcon.Error);
+            if (choice == DialogResult.Yes)
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo { FileName = WebView2DownloadUrl, UseShellExecute = true });
+                }
+                catch { }
+            }
+        }
+    }
+
+    private async void OnProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
+    {
+        if (IsDisposed || _allowExit) return;
+
+        // Auto-recover from GPU driver resets / WebView2 renderer crashes (rate-limited to 3 retries / 60s).
+        if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.RenderProcessExited
+            or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive
+            or CoreWebView2ProcessFailedKind.GpuProcessExited)
+        {
+            DateTime now = DateTime.UtcNow;
+            while (_recentRecoveries.Count > 0 && (now - _recentRecoveries.Peek()).TotalSeconds > 60)
+                _recentRecoveries.Dequeue();
+
+            if (_recentRecoveries.Count >= 3) return;
+            _recentRecoveries.Enqueue(now);
+
+            try
+            {
+                _isSuspended = false;
+                await Task.Delay(600);
+                if (!IsDisposed && _webReady)
+                {
+                    LoadConfiguredHtml();
+                }
+            }
+            catch
+            {
+                // Ignore recovery errors if shutting down.
+            }
         }
     }
 
@@ -485,7 +648,11 @@ internal sealed class WallpaperForm : Form
                     isSave ? Environment.SpecialFolder.MyDocuments : Environment.SpecialFolder.MyPictures)
             };
 
-            DialogResult result = _isAttachedToDesktop ? dialog.ShowDialog() : dialog.ShowDialog(this);
+            DialogResult result;
+            using (SuspendMouseHookTemporarily())
+            {
+                result = _isAttachedToDesktop ? dialog.ShowDialog() : dialog.ShowDialog(this);
+            }
             if (result != DialogResult.OK)
             {
                 e.Cancel = true;
@@ -577,12 +744,6 @@ internal sealed class WallpaperForm : Form
                 PushConfigToBridge();
                 SyncPauseAndAudio();
             }
-            else if (type == "metrics")
-            {
-                int fps = root.TryGetProperty("fps", out var f) ? f.GetInt32() : 0;
-                bool paused = root.TryGetProperty("paused", out var p) && p.GetBoolean();
-                MetricsUpdated?.Invoke(fps, paused);
-            }
         }
         catch
         {
@@ -608,7 +769,7 @@ internal sealed class WallpaperForm : Form
 
     private bool ShouldPauseRendering()
     {
-        if (_config.ManualPaused) return true;
+        if (_config.ManualPaused || _powerSuspended) return true;
         if (_isAttachedToDesktop)
         {
             if (_sessionLocked && _config.PauseOnLockScreen) return true;
@@ -642,7 +803,6 @@ internal sealed class WallpaperForm : Form
                 SendJsonToBridge(new { type = "pause", paused = true });
                 ScheduleWebViewSuspend();
             }
-            MetricsUpdated?.Invoke(0, true);
         }
     }
 
@@ -834,6 +994,9 @@ internal sealed class WallpaperForm : Form
         _occlusionTimer.Stop();
         _reattachTimer.Stop();
         _revealFallbackTimer.Stop();
+        _occlusionTimer.Dispose();
+        _reattachTimer.Dispose();
+        _revealFallbackTimer.Dispose();
         _mouseForwarder.Dispose();
 
         // Use pure Win32 SW_HIDE before detaching/disposing (never Form.Opacity=0 which throws Win32Exception 87

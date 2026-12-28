@@ -46,6 +46,8 @@ internal static class Win32Desktop
     private const uint SPI_SETDESKWALLPAPER = 0x0014;
     private const uint SPI_GETDESKWALLPAPER = 0x0073;
     private const uint SPIF_SENDCHANGE = 0x02;
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
+    private const int MDT_EFFECTIVE_DPI = 0;
 
     private const int VK_SHIFT = 0x10;
     private const int VK_CONTROL = 0x11;
@@ -148,6 +150,15 @@ internal static class Win32Desktop
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hWnd);
+
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern bool SystemParametersInfo(uint uiAction, uint uiParam, string? pvParam, uint fWinIni);
 
@@ -155,6 +166,34 @@ internal static class Win32Desktop
     private static extern bool SystemParametersInfoGet(uint uiAction, uint uiParam, StringBuilder pvParam, uint fWinIni);
 
     public static uint RegisterTaskbarCreatedMessage() => RegisterWindowMessage("TaskbarCreated");
+
+    public static bool IsWindowValid(IntPtr hwnd) => hwnd != IntPtr.Zero && IsWindow(hwnd);
+
+    /// <summary>
+    /// Queries the exact effective DPI scale of a specific monitor via shcore.dll (Win8.1/10/11).
+    /// Avoids coordinate drift on heterogeneous multi-DPI setups where a WS_CHILD form reports the primary monitor's DPI.
+    /// </summary>
+    public static double GetMonitorScaleFactor(Screen screen)
+    {
+        try
+        {
+            var center = new POINT
+            {
+                X = screen.Bounds.Left + screen.Bounds.Width / 2,
+                Y = screen.Bounds.Top + screen.Bounds.Height / 2
+            };
+            IntPtr hMon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+            if (hMon != IntPtr.Zero && GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0 && dpiX >= 72)
+            {
+                return dpiX / 96.0;
+            }
+        }
+        catch
+        {
+            // Fall back cleanly if shcore.dll is unavailable.
+        }
+        return 1.0;
+    }
 
     /// <summary>
     /// Locates the Windows desktop wallpaper layer behind desktop icons.
@@ -543,15 +582,13 @@ internal sealed class DesktopMouseForwarder : IDisposable
     [DllImport("user32.dll")]
     private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr GetModuleHandle(string? lpModuleName);
-
     private readonly LowLevelMouseProc _proc;
     // (kind: "move"|"down"|"up"|"wheel", localPxX, localPxY, buttonsMask, wheelDeltaY)
     private readonly Action<string, int, int, int, int> _onPointer;
     private Rectangle _cachedBounds;
     private IntPtr _hookId = IntPtr.Zero;
     private long _lastMoveTicks;
+    private bool _desiredEnabled;
     private bool _allowDragAndWheel;
     private bool _pointerDownOnDesktop;
     private Win32Desktop.POINT _downPoint;
@@ -570,19 +607,44 @@ internal sealed class DesktopMouseForwarder : IDisposable
 
     public void SetEnabled(bool enabled, bool allowDragAndWheel = false)
     {
+        _desiredEnabled = enabled;
         _allowDragAndWheel = allowDragAndWheel;
         if (enabled && _hookId == IntPtr.Zero)
         {
-            using var curProcess = Process.GetCurrentProcess();
-            using var curModule = curProcess.MainModule;
-            _hookId = SetWindowsHookEx(WH_MOUSE_LL, _proc, GetModuleHandle(curModule?.ModuleName), 0);
+            InstallHook();
         }
         else if (!enabled && _hookId != IntPtr.Zero)
         {
+            UninstallHook();
+        }
+    }
+
+    /// <summary>
+    /// Re-installs the WH_MOUSE_LL hook if currently enabled, recovering cleanly if Windows silently
+    /// unhooked it during sleep/hibernate or a transient UI freeze.
+    /// </summary>
+    public void ReinstallIfEnabled()
+    {
+        if (!_desiredEnabled) return;
+        UninstallHook();
+        InstallHook();
+    }
+
+    private void InstallHook()
+    {
+        if (_hookId != IntPtr.Zero) return;
+        // For WH_MOUSE_LL, hMod may be IntPtr.Zero (safer and cleaner in single-file deployments).
+        _hookId = SetWindowsHookEx(WH_MOUSE_LL, _proc, IntPtr.Zero, 0);
+    }
+
+    private void UninstallHook()
+    {
+        if (_hookId != IntPtr.Zero)
+        {
             UnhookWindowsHookEx(_hookId);
             _hookId = IntPtr.Zero;
-            _pointerDownOnDesktop = false;
         }
+        _pointerDownOnDesktop = false;
     }
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)

@@ -11,7 +11,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>peach.ico</ApplicationIcon>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
-    <Version>1.5.2</Version>
+    <Version>1.5.3</Version>
     <Authors>Anle Orchard Wallpaper Contributors</Authors>
     <Description>面向安乐果园的解耦式 Windows 独立桌面壁纸宿主程序（不含游戏素材）</Description>
   </PropertyGroup>

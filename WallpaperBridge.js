@@ -82,8 +82,6 @@
   let nextHandle = 1;
   let scheduled = false;
   let lastDraw = 0;
-  let renderedFrames = 0;
-  let lastFpsReport = performance.now();
 
   function schedulePump() {
     if (scheduled || state.paused || pending.size === 0) return;
@@ -95,7 +93,7 @@
     scheduled = false;
     if (state.paused) return;
 
-    // Only apply FPS cap in wallpaper mode; interactive window runs at full native cadence.
+    // Only apply FPS cap in wallpaper mode; interactive mode runs at full native cadence.
     const capActive = state.mode === 'wallpaper' && state.targetFps > 0 && state.targetFps < 60;
     const minInterval = capActive ? (1000 / state.targetFps) - 1.4 : 0;
 
@@ -105,13 +103,6 @@
     }
 
     lastDraw = now;
-    renderedFrames++;
-    if (now - lastFpsReport >= 1000) {
-      const measured = Math.round((renderedFrames * 1000) / Math.max(1, now - lastFpsReport));
-      renderedFrames = 0;
-      lastFpsReport = now;
-      postToHost({ type: 'metrics', fps: measured, paused: state.paused, mode: state.mode });
-    }
 
     const batch = Array.from(pending.entries());
     pending.clear();
@@ -239,12 +230,8 @@
       window.dispatchEvent(new CustomEvent(flag ? 'anle:wallpaper-pause' : 'anle:wallpaper-resume'));
     } catch (_) {}
 
-    if (flag) {
-      postToHost({ type: 'metrics', fps: 0, paused: true, mode: state.mode });
-    } else {
+    if (!flag) {
       lastDraw = 0;
-      lastFpsReport = performance.now();
-      renderedFrames = 0;
       schedulePump();
     }
 

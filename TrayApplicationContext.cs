@@ -47,6 +47,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         SystemEvents.SessionSwitch += OnSessionSwitch;
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
+        // Keep auto-start registry path up-to-date if the portable single-file EXE was moved.
+        if (_config.StartWithWindows)
+        {
+            Win32Desktop.SetAutoStart(true);
+        }
 
         // Always start in wallpaper mode when a valid HTML/package is already configured so startup
         // never opens in interactive mode; only open the onboarding window if nothing is configured yet.
@@ -72,6 +79,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add(_modeWallpaperItem);
         menu.Items.Add(_modeInteractiveItem);
         menu.Items.Add(new FluentSeparator());
+
+        menu.Items.Add(CreateItem("更换离线包…", FluentItemKind.Default, (_, _) => PickHtmlOrZipFile()));
 
         _monitorMenu = CreateItem("目标显示器", FluentItemKind.Default);
         menu.StyleSubMenu(_monitorMenu);
@@ -188,6 +197,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private void RebuildMonitorSubmenu()
     {
+        foreach (ToolStripItem old in _monitorMenu.DropDownItems)
+        {
+            old.Dispose();
+        }
         _monitorMenu.DropDownItems.Clear();
         var screens = Screen.AllScreens;
         for (int i = 0; i < screens.Length; i++)
@@ -238,7 +251,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
             CheckFileExists = true
         };
 
-        if (dialog.ShowDialog() == DialogResult.OK)
+        DialogResult dr;
+        using (_form.SuspendMouseHookTemporarily())
+        {
+            dr = dialog.ShowDialog();
+        }
+        if (dr == DialogResult.OK)
         {
             _ = ImportPackageAsync(dialog.FileName);
         }
@@ -318,7 +336,23 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             item.Checked = item.Tag is FluentMenuTag tag && tag.Value is string key && key == _config.WallpaperCameraMode;
         }
-        RebuildMonitorSubmenu();
+        // Only update monitor checkmarks without rebuilding/allocating new menu items on every click.
+        var screens = Screen.AllScreens;
+        if (_monitorMenu.DropDownItems.Count != screens.Length)
+        {
+            RebuildMonitorSubmenu();
+        }
+        else
+        {
+            string primaryDev = (Screen.PrimaryScreen ?? screens[0]).DeviceName;
+            string targetDev = string.IsNullOrEmpty(_config.MonitorDeviceName) ? primaryDev : _config.MonitorDeviceName;
+            foreach (ToolStripMenuItem item in _monitorMenu.DropDownItems)
+            {
+                item.Checked = item.Tag is FluentMenuTag tag &&
+                    tag.Value is string dev &&
+                    string.Equals(dev, targetDev, StringComparison.OrdinalIgnoreCase);
+            }
+        }
     }
 
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
@@ -341,6 +375,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
+    private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+    {
+        if (_form.IsDisposed || !_form.IsHandleCreated) return;
+        if (e.Mode is PowerModes.Suspend or PowerModes.Resume)
+        {
+            bool suspending = e.Mode == PowerModes.Suspend;
+            _form.BeginInvoke(() => _form.OnPowerModeChanged(suspending));
+        }
+    }
+
     private static Icon LoadAppIcon(Size desiredSize)
     {
         var asm = Assembly.GetExecutingAssembly();
@@ -357,6 +401,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         SystemEvents.SessionSwitch -= OnSessionSwitch;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _trayIcon.Visible = false;
         _trayIcon.Icon?.Dispose();
         _trayIcon.Dispose();

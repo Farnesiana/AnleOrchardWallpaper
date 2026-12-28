@@ -161,19 +161,30 @@ internal sealed class FluentSeparator : ToolStripSeparator
 
 internal sealed class FluentContextMenuStrip : ContextMenuStrip
 {
+    private readonly Font _menuFont;
     private FluentPalette _palette;
 
     public FluentContextMenuStrip()
     {
         _palette = FluentPalette.Current();
+        _menuFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
         DropShadowEnabled = false;
         ShowImageMargin = false;
         ShowCheckMargin = false;
         Padding = new Padding(4, 4, 4, 4);
-        Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
+        Font = _menuFont;
         Renderer = new FluentToolStripRenderer(() => _palette);
         BackColor = _palette.Surface;
         ForeColor = _palette.Text;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _menuFont.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     public void StyleSubMenu(ToolStripMenuItem parentItem)
