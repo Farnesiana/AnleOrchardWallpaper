@@ -1,0 +1,20 @@
+# .NET build & publish outputs
+bin/
+obj/
+publish/
+
+# IDE & user-specific files
+.vs/
+*.user
+*.suo
+*.cache
+*.log
+*.tmp
+
+# Never track local game assets or exported offline packages
+assets/
+dist/
+*.html
+*.htm
+*.orchard
+*.zip

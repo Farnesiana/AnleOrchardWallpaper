@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>AnleOrchardWallpaper</AssemblyName>
+    <RootNamespace>AnleOrchardWallpaper</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>peach.ico</ApplicationIcon>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Version>1.5.2</Version>
+    <Authors>Anle Orchard Wallpaper Contributors</Authors>
+    <Description>面向安乐果园的解耦式 Windows 独立桌面壁纸宿主程序（不含游戏素材）</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="WallpaperBridge.js">
+      <LogicalName>AnleOrchardWallpaper.WallpaperBridge.js</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="peach.ico">
+      <LogicalName>AnleOrchardWallpaper.peach.ico</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <!-- WinForms-only host: drop the unused WebView2 WPF assembly to avoid WindowsBase 4.0/5.0 conflicts. -->
+  <Target Name="ExcludeUnusedWebView2Wpf" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="%(Reference.Identity)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
+</Project>
